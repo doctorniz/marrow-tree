@@ -1,0 +1,22 @@
+services:
+  marrow-tree:
+    build: .
+    image: marrow-tree:latest
+    container_name: marrow-tree
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      # Everything lives here: the database and all photos. Back it up!
+      # Prefer a folder on the host? Use "- ./data:/data" instead, and run
+      # "sudo chown -R 1000:1000 ./data" once so the container can write to it.
+      - marrow-data:/data
+    environment:
+      # Set to true when running behind a reverse proxy (Caddy, nginx, Traefik…)
+      # so client IPs and https are detected correctly.
+      TRUST_PROXY: "false"
+      # Optional: choose your own first-run setup code instead of reading it from the logs.
+      # SETUP_CODE: "pick-something-long"
+
+volumes:
+  marrow-data:
