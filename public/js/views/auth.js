@@ -49,7 +49,7 @@ function nextPath() {
 async function enter(path) {
   await loadSession();
   state.graph = null;
-  window.dispatchEvent(new CustomEvent('mt:session'));
+  window.dispatchEvent(new CustomEvent('mt:session', { detail: { reset: true } }));
   navigate(path, { replace: true });
 }
 

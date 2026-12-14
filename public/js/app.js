@@ -1,5 +1,5 @@
 import { h, add, clear, api, icon, avatar, displayName, lifeSpan, showError, toast } from './lib.js';
-import { state, loadSession, loadGraph, navigate, canEdit } from './store.js';
+import { state, loadSession, loadGraph, navigate, canEdit, getTheme, setTheme } from './store.js';
 import { matches, sortedPeople } from './graph.js';
 import { openPersonForm } from './editor.js';
 import { treeView } from './views/tree.js';
@@ -23,10 +23,26 @@ const ROUTES = [
 const header = h('header.topbar');
 const main = h('main#main', { tabindex: -1 });
 let current = null;
+let currentSection = null;
 
 document.body.append(h('a.skip-link', { href: '#main' }, 'Skip to content'), header, main);
 
+function themeButton() {
+  const mode = getTheme();
+  const isDark = mode === 'dark' || (mode === 'auto' && window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+  const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
+  return h('button.icon-btn.theme-btn', {
+    type: 'button', title: label, 'aria-label': label,
+    on: {
+      click: () => {
+        setTheme(isDark ? 'light' : 'dark');
+      },
+    },
+  }, icon(isDark ? 'sun' : 'moon', 17));
+}
+
 function renderHeader(section) {
+  currentSection = section;
   clear(header);
   header.hidden = section === 'auth';
   if (section === 'auth') return;
@@ -41,6 +57,7 @@ function renderHeader(section) {
         type: 'button',
         on: { click: async () => { const id = await openPersonForm({}); if (id) navigate(`/person/${id}`); } },
       }, icon('plus', 16), h('span', 'Add person')),
+      themeButton(),
       s.user ? userMenu() : h('a.btn.btn-ghost', { href: `/login?next=${encodeURIComponent(location.pathname)}` }, icon('user', 16), h('span', 'Family sign in'))));
 }
 
@@ -197,9 +214,16 @@ document.addEventListener('click', (e) => {
 
 window.addEventListener('popstate', route);
 window.addEventListener('mt:route', route);
-window.addEventListener('mt:session', () => {
-  current?.instance?.destroy?.();
-  current = null;
+window.addEventListener('mt:session', (e) => {
+  if (e.detail?.reset) {
+    current?.instance?.destroy?.();
+    current = null;
+  } else if (currentSection && currentSection !== 'auth') {
+    renderHeader(currentSection);
+  }
+});
+window.addEventListener('mt:theme', () => {
+  if (currentSection && currentSection !== 'auth') renderHeader(currentSection);
 });
 window.addEventListener('mt:locked', async () => {
   await loadSession();

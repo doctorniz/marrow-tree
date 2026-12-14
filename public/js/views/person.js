@@ -2,8 +2,9 @@ import {
   h, add, clear, api, icon, avatar, displayName, lifeSpan, formatDate, visibilityBadge, showError, toast, confirmDialog, modal,
 } from '../lib.js';
 import { state, loadGraph, canEdit, isFamily, navigate, changed } from '../store.js';
+import { findRelationship } from '../graph.js';
 import {
-  openPersonForm, openPhotoUpload, openPhotoEdit, deletePerson, openUnionEdit, enableDrop,
+  openPersonForm, openPhotoUpload, openPhotoEdit, deletePerson, openUnionEdit, openParentEdit, openRelationFinder, enableDrop,
 } from '../editor.js';
 
 const UNION_LABEL = { married: 'Married', partner: 'Partners', divorced: 'Divorced', separated: 'Separated', widowed: 'Widowed' };
@@ -36,14 +37,25 @@ export async function personView(root, params) {
 
     const born = [formatDate(p.birth_date), p.birth_place].filter(Boolean).join(' · ');
     const died = [formatDate(p.death_date), p.death_place].filter(Boolean).join(' · ');
+    const myId = state.session?.user?.person_id;
+    const relToMe = myId && myId !== p.id ? findRelationship(g, myId, p.id) : null;
 
     const hero = h('section.profile-hero',
       h('button.profile-photo', {
         type: 'button', 'aria-label': 'View photo', disabled: !p.photo,
-        on: { click: () => { const ph = data.photos.find((x) => x.id === p.photo_id) || data.photos[0]; if (ph) openLightbox(data.photos, data.photos.indexOf(ph)); } },
+        on: {
+          click: () => {
+            const ph = data.photos.find((x) => (p.photo_id != null ? x.id === p.photo_id : x.thumb === p.photo)) || data.photos[0];
+            if (ph) openLightbox(data.photos, data.photos.indexOf(ph));
+          },
+        },
       }, avatar(p, 'xxl')),
       h('div.profile-head',
-        h('div.profile-badges', visibilityBadge(p.visibility), !p.is_living && h('span.badge', 'Deceased')),
+        h('div.profile-badges',
+          visibilityBadge(p.visibility),
+          !p.is_living && h('span.badge', 'Deceased'),
+          myId === p.id && h('span.badge.badge-me', 'You'),
+          relToMe && h('span.badge.badge-rel', `Your ${relToMe.label.toLowerCase()}`)),
         h('h1.serif.profile-name', displayName(p, { full: true })),
         p.nickname && h('p.profile-nick', `Known as “${p.nickname}”`),
         h('dl.facts.facts-inline',
@@ -52,6 +64,7 @@ export async function personView(root, params) {
           !born && !died && [h('dt', 'Life'), h('dd.muted', lifeSpan(p) || 'No dates yet')]),
         h('div.profile-actions',
           h('a.btn', { href: `/tree/${p.id}` }, icon('tree', 16), 'Show in tree'),
+          g.size >= 2 && h('button.btn.btn-ghost', { type: 'button', on: { click: () => openRelationFinder(p.id) } }, icon('link', 15), 'Relationship'),
           editor && h('button.btn.btn-primary', { type: 'button', on: { click: async () => { if (await openPersonForm({ person: p })) load(); } } }, icon('edit', 16), 'Edit'),
           editor && p.can_manage && h('button.btn.btn-ghost.btn-danger-text', {
             type: 'button', on: { click: async () => { if (await deletePerson(p)) navigate('/tree'); } },
@@ -69,7 +82,7 @@ export async function personView(root, params) {
     const photoGrid = h('div.photo-grid', data.photos.map((ph, i) => h('button.photo-tile', {
       type: 'button', 'aria-label': ph.caption || 'Photo', on: { click: () => openLightbox(data.photos, i) },
     }, h('img', { src: ph.thumb, alt: ph.caption || '', loading: 'lazy' }),
-    ph.visibility === 'family' || !ph.public_ok ? h('span.photo-lock', { title: 'Family only' }, icon('lock', 12)) : null)));
+    isFamily() && (ph.visibility === 'family' || !ph.public_ok) ? h('span.photo-lock', { title: 'Family only' }, icon('lock', 12)) : null)));
     if (editor) {
       photoGrid.prepend(h('button.photo-tile.photo-add', { type: 'button', on: { click: () => upload() } }, icon('plus', 24), h('span', 'Add photos')));
     }
@@ -103,26 +116,10 @@ export async function personView(root, params) {
           h('span.rel-text', h('span.rel-name', displayName(r, { full: true })), h('span.rel-sub', [lifeSpan(r), sub].filter(Boolean).join(' · ')))),
         editor && actions);
     };
-    const unlinkParent = (parentId, childId) => h('button.icon-btn.rel-x', {
-      type: 'button', title: 'Remove this connection', 'aria-label': 'Remove this connection',
-      on: {
-        click: async () => {
-          const ok = await confirmDialog({
-            title: 'Remove this connection?',
-            message: `${displayName(g.get(parentId))} will no longer be recorded as a parent of ${displayName(g.get(childId))}. Both stay in the tree.`,
-            confirmLabel: 'Remove', danger: true,
-          });
-          if (!ok) return;
-          try {
-            await api.del('/api/relationships/parent', { parent_id: parentId, child_id: childId });
-            await changed();
-            load();
-          } catch (err) {
-            showError(err);
-          }
-        },
-      },
-    }, icon('x', 14));
+    const editParent = (parentId, childId, kind) => h('button.icon-btn.rel-x', {
+      type: 'button', title: 'Edit connection', 'aria-label': 'Edit connection',
+      on: { click: async () => { if (await openParentEdit(g.get(parentId), g.get(childId), kind)) load(); } },
+    }, icon('edit', 14));
     const add = (label, as) => editor && h('button.rel-add', {
       type: 'button',
       on: { click: async () => { if (await openPersonForm({ relation: { as, of: p.id } })) load(); } },
@@ -132,10 +129,13 @@ export async function personView(root, params) {
     const partnerLinks = g.partnerLinks(p.id);
     const childLinks = g.childLinks(p.id);
     const siblings = g.siblingsOf(p.id);
-    const group = (title, items, addBtn) => h('div.rel-group', h('h3', title), items.length ? items : null, addBtn);
+    const group = (title, items, addBtn) => {
+      if (!items.length && !addBtn) return null;
+      return h('div.rel-group', h('h3', title), items.length ? items : null, addBtn);
+    };
 
-    return h('div',
-      group('Parents', parentLinks.map((l) => chip(l.id, PARENT_KIND[l.kind], unlinkParent(l.id, p.id))), parentLinks.length < 2 && add('Add parent', 'parent')),
+    const groups = [
+      group('Parents', parentLinks.map((l) => chip(l.id, PARENT_KIND[l.kind], editParent(l.id, p.id, l.kind))), add('Add parent', 'parent')),
       group('Partners', partnerLinks.map((l) => {
         const u = l.union;
         const sub = [UNION_LABEL[u.kind], u.start_date && formatDate(u.start_date)].filter(Boolean).join(' ');
@@ -144,8 +144,11 @@ export async function personView(root, params) {
           on: { click: async () => { if (await openUnionEdit(u, p, g.get(l.id))) load(); } },
         }, icon('edit', 14)));
       }), add('Add partner', 'partner')),
-      group('Children', childLinks.map((l) => chip(l.id, PARENT_KIND[l.kind], unlinkParent(p.id, l.id))), add('Add child', 'child')),
-      (siblings.length > 0 || parentLinks.length > 0) && group('Siblings', siblings.map((sid) => chip(sid)), parentLinks.length > 0 && add('Add sibling', 'sibling')));
+      group('Children', childLinks.map((l) => chip(l.id, PARENT_KIND[l.kind], editParent(p.id, l.id, l.kind))), add('Add child', 'child')),
+      (siblings.length > 0 || parentLinks.length > 0) && group('Siblings', siblings.map((sid) => chip(sid)), parentLinks.length > 0 && add('Add sibling', 'sibling')),
+    ].filter(Boolean);
+
+    return groups.length ? h('div', groups) : h('p.muted', 'No family connections recorded yet.');
   }
 
   function openLightbox(photos, index) {
@@ -159,6 +162,7 @@ export async function personView(root, params) {
         const info = h('div.lightbox-info');
         const show = () => {
           const ph = photos[i];
+          const isPrimary = data.person.photo_id === ph.id;
           img.src = ph.full;
           img.alt = ph.caption || '';
           add(clear(info),
@@ -169,24 +173,43 @@ export async function personView(root, params) {
                 const r = g.get(pid);
                 return r && h('a.chip', { href: `/person/${pid}`, on: { click: () => close() } }, avatar(r, 'xs'), displayName(r));
               })),
-              visibilityBadge(ph.public_ok ? 'public' : 'family')),
+              h('div.profile-badges',
+                visibilityBadge(isFamily() ? (ph.public_ok ? 'public' : 'family') : 'public'),
+                isPrimary && h('span.badge', icon('star', 12), 'Profile photo'))),
             canEdit() && h('div.lightbox-actions',
-              data.person.photo_id !== ph.id && h('button.btn.btn-sm', {
-                type: 'button',
-                on: {
-                  click: async () => {
-                    try {
-                      await api.post(`/api/people/${data.person.id}/photo`, { photo_id: ph.id });
-                      await changed();
-                      toast('Profile photo updated');
-                      close();
-                      load();
-                    } catch (err) {
-                      showError(err);
-                    }
+              isPrimary
+                ? h('button.btn.btn-sm', {
+                  type: 'button',
+                  on: {
+                    click: async () => {
+                      try {
+                        await api.post(`/api/people/${data.person.id}/photo`, { photo_id: null });
+                        await changed();
+                        toast('Profile photo cleared');
+                        close();
+                        load();
+                      } catch (err) {
+                        showError(err);
+                      }
+                    },
                   },
-                },
-              }, icon('user', 14), 'Use as profile photo'),
+                }, icon('x', 14), 'Remove as profile photo')
+                : h('button.btn.btn-sm', {
+                  type: 'button',
+                  on: {
+                    click: async () => {
+                      try {
+                        await api.post(`/api/people/${data.person.id}/photo`, { photo_id: ph.id });
+                        await changed();
+                        toast('Profile photo updated');
+                        close();
+                        load();
+                      } catch (err) {
+                        showError(err);
+                      }
+                    },
+                  },
+                }, icon('user', 14), 'Use as profile photo'),
               h('button.btn.btn-sm', { type: 'button', on: { click: async () => { close(); if (await openPhotoEdit(ph, data.person)) load(); } } }, icon('edit', 14), 'Details'),
               ph.can_manage && h('button.btn.btn-sm.btn-danger-text', {
                 type: 'button',

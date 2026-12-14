@@ -2,8 +2,8 @@
 import {
   h, api, modal, toast, showError, field, avatar, displayName, lifeSpan, icon, busy, confirmDialog, clear,
 } from './lib.js';
-import { state, changed, isAdmin } from './store.js';
-import { sortedPeople, matches } from './graph.js';
+import { state, changed, isAdmin, navigate } from './store.js';
+import { sortedPeople, matches, findRelationship } from './graph.js';
 import { prepareImage } from './image.js';
 
 const RELATION_TITLES = {
@@ -34,8 +34,8 @@ export function visibilityPicker(value, { disabled = false, note } = {}) {
 function segmented(options, value) {
   let current = value;
   const name = `seg-${Math.random()}`;
-  const el = h('div.segmented', { role: 'radiogroup' }, options.map(([v, label]) => {
-    const input = h('input', { type: 'radio', name, value: v, checked: v === value });
+  const el = h('div.segmented', { role: 'radiogroup' }, options.map(([v, label, disabled = false]) => {
+    const input = h('input', { type: 'radio', name, value: v, checked: v === value, disabled });
     input.addEventListener('change', () => { current = v; });
     return h('label', input, h('span', label));
   }));
@@ -115,25 +115,52 @@ export function openPersonForm({ person = null, relation = null } = {}) {
   });
 }
 
+const PARENT_KIND_OPTIONS = [
+  ['biological', 'Biological'],
+  ['adopted', 'Adopted'],
+  ['step', 'Step'],
+  ['foster', 'Foster'],
+];
+
 function relationExtras(relation, anchor) {
   const g = state.graph;
   const extras = { el: null, apply: (rel) => rel };
   if (!relation) return extras;
   if (relation.as === 'child') {
     const coParents = g.coParentsOf(anchor.id);
-    if (!coParents.length) return extras;
-    const select = h('select.input',
-      coParents.map((id) => h('option', { value: id }, displayName(g.get(id), { full: true }))),
-      h('option', { value: '' }, 'Someone else / not recorded'));
-    extras.el = field('Other parent', select, 'You can add or change the other parent later.');
-    extras.apply = (rel) => ({ ...rel, other_parent: select.value ? Number(select.value) : null });
-  } else if (relation.as === 'parent') {
-    const existing = g.parentsOf(anchor.id);
-    if (existing.length === 1) {
-      const t = toggle(`Partner of ${displayName(g.get(existing[0]))}`, true);
-      extras.el = h('div.field', t.el);
-      extras.apply = (rel) => ({ ...rel, partner_of: t.input.checked ? existing[0] : null });
+    const kind = segmented(PARENT_KIND_OPTIONS, 'biological');
+    const items = [h('fieldset.field', h('legend', 'Parent relationship'), kind.el)];
+    let select = null;
+    if (coParents.length) {
+      select = h('select.input',
+        coParents.map((id) => h('option', { value: id }, displayName(g.get(id), { full: true }))),
+        h('option', { value: '' }, 'Someone else / not recorded'));
+      items.unshift(field('Other parent', select, 'You can add or change the other parent later.'));
     }
+    extras.el = h('div', items);
+    extras.apply = (rel) => ({ ...rel, kind: kind.value, ...(select ? { other_parent: select.value ? Number(select.value) : null } : {}) });
+  } else if (relation.as === 'parent') {
+    const existingLinks = g.parentLinks(anchor.id);
+    const bioFull = existingLinks.filter((l) => l.kind === 'biological').length >= 2;
+    const opts = PARENT_KIND_OPTIONS.map(([v, label]) => [v, label, v === 'biological' && bioFull]);
+    const kind = segmented(opts, bioFull ? 'step' : 'biological');
+    const items = [
+      h('fieldset.field',
+        h('legend', 'Parent relationship'),
+        kind.el,
+        bioFull && h('p.hint', `${displayName(anchor)} already has two biological parents. Choose adopted, step or foster.`)),
+    ];
+    let partnerToggle = null;
+    if (existingLinks.length === 1) {
+      partnerToggle = toggle(`Partner of ${displayName(g.get(existingLinks[0].id))}`, true);
+      items.push(h('div.field', partnerToggle.el));
+    }
+    extras.el = h('div', items);
+    extras.apply = (rel) => ({
+      ...rel,
+      kind: kind.value,
+      ...(partnerToggle ? { partner_of: partnerToggle.input.checked ? existingLinks[0].id : null } : {}),
+    });
   } else if (relation.as === 'partner') {
     const kind = segmented([['married', 'Married'], ['partner', 'Partners'], ['divorced', 'Divorced'], ['widowed', 'Widowed']], 'married');
     extras.el = h('fieldset.field', h('legend', 'Relationship'), kind.el);
@@ -516,5 +543,125 @@ export function openUnionEdit(union, a, b) {
         return form;
       },
     });
+  });
+}
+
+export function openParentEdit(parent, child, currentKind) {
+  return new Promise((resolve) => {
+    let saved = false;
+    const g = state.graph;
+    const bioCount = g.parentLinks(child.id).filter((l) => l.kind === 'biological' && l.id !== parent.id).length;
+    const opts = PARENT_KIND_OPTIONS.map(([v, label]) => [v, label, v === 'biological' && bioCount >= 2]);
+    modal({
+      title: `${displayName(parent)} → ${displayName(child)}`,
+      onClose: () => resolve(saved),
+      content: (close) => {
+        const kind = segmented(opts, currentKind || 'biological');
+        const submit = h('button.btn.btn-primary', { type: 'submit' }, 'Save');
+        const remove = h('button.btn.btn-ghost.btn-danger-text', { type: 'button' }, icon('trash', 15), 'Remove connection');
+        remove.addEventListener('click', async () => {
+          const ok = await confirmDialog({
+            title: 'Remove this connection?',
+            message: `${displayName(parent)} will no longer be recorded as a parent of ${displayName(child)}. Both stay in the tree.`,
+            confirmLabel: 'Remove',
+            danger: true,
+          });
+          if (!ok) return;
+          try {
+            await api.del('/api/relationships/parent', { parent_id: parent.id, child_id: child.id });
+            saved = true;
+            await changed();
+            toast('Connection removed');
+            close();
+          } catch (err) {
+            showError(err);
+          }
+        });
+        const form = h('form',
+          h('p.muted', `How is ${displayName(parent)} a parent to ${displayName(child)}?`),
+          h('fieldset.field',
+            h('legend', 'Parent type'),
+            kind.el,
+            bioCount >= 2 && h('p.hint', `${displayName(child)} already has two biological parents.`)),
+          h('div.modal-actions.split', remove, h('span', h('button.btn.btn-ghost', { type: 'button', on: { click: () => close() } }, 'Cancel'), submit)));
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          busy(submit, async () => {
+            try {
+              await api.patch('/api/relationships/parent', { parent_id: parent.id, child_id: child.id, kind: kind.value });
+              saved = true;
+              await changed();
+              toast('Connection updated');
+              close();
+            } catch (err) {
+              showError(err);
+            }
+          })();
+        });
+        return form;
+      },
+    });
+  });
+}
+
+const EDGE_WORD = { parent: 'parent', child: 'child', partner: 'partner' };
+
+export function openRelationFinder(initialFromId = null) {
+  const g = state.graph;
+  const visible = sortedPeople(g).filter((p) => !p.private);
+  let fromId = initialFromId && g.get(initialFromId) && !g.get(initialFromId).private ? initialFromId : (visible[0]?.id ?? null);
+  let toId = visible.find((p) => p.id !== fromId)?.id ?? fromId;
+
+  modal({
+    title: 'How are two people related?',
+    wide: true,
+    content: (close) => {
+      if (visible.length < 2) {
+        return h('p.muted', 'Add at least two visible people to compare how they’re related.');
+      }
+      const makeSelect = (label, current, onChange) => {
+        const sel = h('select.input', visible.map((p) => h('option', { value: p.id, selected: p.id === current }, displayName(p, { full: true }))));
+        sel.addEventListener('change', () => onChange(Number(sel.value)));
+        return field(label, sel);
+      };
+      const out = h('div.rel-finder-result');
+      const draw = () => {
+        clear(out);
+        const a = g.get(fromId);
+        const b = g.get(toId);
+        const rel = findRelationship(g, fromId, toId);
+        if (!rel) {
+          out.append(h('div.rel-finder-empty',
+            h('strong', 'Not connected yet'),
+            h('p.muted', `${displayName(a)} and ${displayName(b)} aren’t linked through any recorded relationships.`)));
+          return;
+        }
+        const headline = fromId === toId
+          ? `${displayName(a)} is the same person.`
+          : `${displayName(b)} is ${displayName(a)}’s ${rel.label.toLowerCase()}.`;
+        const chain = h('div.rel-chain');
+        rel.steps.forEach((step, idx) => {
+          const person = g.get(step.id);
+          if (idx > 0) {
+            chain.append(h('span.rel-arrow', h('span.rel-arrow-label', EDGE_WORD[step.edge] || '→'), '→'));
+          }
+          chain.append(h('button.chip.rel-node', {
+            type: 'button',
+            on: { click: () => { close(); navigate(`/tree/${step.id}`); } },
+          }, avatar(person, 'xs'), displayName(person)));
+        });
+        out.append(
+          h('div.rel-finder-card',
+            h('div.rel-finder-badge', rel.label),
+            h('p.rel-finder-headline', headline),
+            rel.steps.length > 1 && chain));
+      };
+      draw();
+      return h('div.rel-finder',
+        h('div.grid-2',
+          makeSelect('From', fromId, (id) => { fromId = id; draw(); }),
+          makeSelect('To', toId, (id) => { toId = id; draw(); })),
+        out);
+    },
   });
 }

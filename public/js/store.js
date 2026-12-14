@@ -23,6 +23,34 @@ export function savePrefs() {
   }
 }
 
+export function getTheme() {
+  try {
+    const v = localStorage.getItem('mt:theme');
+    return v === 'light' || v === 'dark' ? v : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function applyTheme(mode = getTheme()) {
+  if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+  else delete document.documentElement.dataset.theme;
+}
+
+export function setTheme(mode) {
+  const clean = mode === 'light' || mode === 'dark' ? mode : 'auto';
+  try {
+    if (clean === 'auto') localStorage.removeItem('mt:theme');
+    else localStorage.setItem('mt:theme', clean);
+  } catch {
+    /* private mode */
+  }
+  applyTheme(clean);
+  window.dispatchEvent(new CustomEvent('mt:theme', { detail: clean }));
+}
+
+applyTheme();
+
 export async function loadSession() {
   state.session = await api.get('/api/session');
   document.title = state.session.site.name;

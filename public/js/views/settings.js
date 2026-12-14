@@ -1,5 +1,5 @@
 import { h, add, clear, api, icon, field, toast, showError, confirmDialog, modal, displayName, busy } from '../lib.js';
-import { state, loadSession, loadGraph, isAdmin, navigate, changed } from '../store.js';
+import { state, loadSession, loadGraph, isAdmin, navigate, changed, getTheme, setTheme } from '../store.js';
 import { personPicker, visibilityPicker } from '../editor.js';
 
 const ROLE_TEXT = {
@@ -105,9 +105,22 @@ async function account(body) {
     })();
   });
 
+  const themeName = `theme-${Math.random()}`;
+  const currentTheme = getTheme();
+  const themePicker = h('div.segmented', { role: 'radiogroup', 'aria-label': 'Theme' },
+    [['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([v, label]) => {
+      const input = h('input', { type: 'radio', name: themeName, value: v, checked: v === currentTheme });
+      input.addEventListener('change', () => {
+        setTheme(v);
+        toast(`Theme set to ${label.toLowerCase()}`);
+      });
+      return h('label', input, h('span', label));
+    }));
+
   body.append(
     section('Profile', `Signed in as ${user.username} · ${ROLE_TEXT[user.role]}`, nameForm),
     section('This is me', null, meLine),
+    section('Appearance', 'Choose light, dark, or match your device automatically.', themePicker),
     section('Password', null, pwForm));
 }
 
@@ -115,7 +128,42 @@ async function account(body) {
 
 async function site(body) {
   const s = await api.get('/api/settings');
+  const g = state.graph;
   const name = h('input.input', { value: s.site_name });
+  let homePersonId = s.home_person_id || null;
+  const homeLine = h('div.me-line');
+  const renderHomeLine = () => {
+    const p = homePersonId ? g.get(homePersonId) : null;
+    clear(homeLine);
+    add(homeLine,
+      p
+        ? h('span', 'The tree opens centred on ', h('strong', displayName(p, { full: true })), '.')
+        : h('span.muted', 'No starting person chosen yet — opens on the first visible person.'),
+      h('button.btn.btn-sm', {
+        type: 'button',
+        disabled: !g.size,
+        on: {
+          click: () => {
+            const m = modal({
+              title: 'Choose starting person',
+              content: personPicker({
+                onPick: (picked) => {
+                  homePersonId = picked.id;
+                  renderHomeLine();
+                  m.close();
+                },
+              }),
+            });
+          },
+        },
+      }, p ? 'Change' : 'Choose'),
+      p && h('button.btn.btn-sm.btn-ghost', {
+        type: 'button',
+        on: { click: () => { homePersonId = null; renderHomeLine(); } },
+      }, 'Clear'));
+  };
+  renderHomeLine();
+
   const modes = [
     ['public', 'Open', 'Anyone with the link can see people and photos marked Public. Family-only entries show as “Private”.', 'globe'],
     ['password', 'Shared password', 'Visitors need a site password to see Public entries. Handy for a family reunion link.', 'lock'],
@@ -137,7 +185,7 @@ async function site(body) {
   vis.el.querySelector('legend').textContent = 'Default for new people';
   const save = h('button.btn.btn-primary', { type: 'submit' }, 'Save settings');
   const form = h('form',
-    section('Your tree', null, field('Name', name)),
+    section('Your tree', null, field('Name', name), h('div.field', h('label', 'Default starting person'), homeLine, h('p.hint', 'Visitors and members who haven’t linked “This is me” start here.'))),
     section('Who can look at the tree?', 'Signed-in family members can always see everything. These options control everyone else.',
       h('fieldset.field', accessGroup), pwField),
     section('New people', null, vis.el),
@@ -146,7 +194,7 @@ async function site(body) {
     e.preventDefault();
     busy(save, async () => {
       try {
-        const payload = { site_name: name.value, default_visibility: vis.value };
+        const payload = { site_name: name.value, default_visibility: vis.value, home_person_id: homePersonId || '' };
         if (sitePw.value) payload.site_password = sitePw.value;
         payload.access = access;
         await api.patch('/api/settings', payload);
