@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { openMemoryDb } from '../server/db.js';
 import { createApp } from '../server/app.js';
+import { buildGraph, findRelationship } from '../public/js/graph.js';
 
 // A 1x1 JPEG, enough to pass upload validation.
 const JPEG = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
@@ -215,4 +216,83 @@ test('the app shell is served for client routes with security headers', async ()
   assert.match(res.headers.get('content-security-policy'), /default-src 'self'/);
   assert.match(await res.text(), /<script type="module" src="\/js\/app.js">/);
   assert.equal((await fetch(`${base}/../server/app.js`)).status, 404);
+});
+
+test('parent types can be set, updated, and allow step/adopted parents beyond two biological', async () => {
+  const p2 = (await admin.post('/api/people', { given_names: 'Arthur', surname: 'Hill', visibility: 'public' })).body.person.id;
+  const step = (await admin.post('/api/people', { given_names: 'Clara', surname: 'Hill', visibility: 'public' })).body.person.id;
+  assert.equal((await admin.post('/api/relationships', { person_id: p2, as: 'parent', of: ids.secret, kind: 'biological' })).status, 200);
+  // 3rd biological parent is rejected, but step parent succeeds.
+  assert.equal((await admin.post('/api/relationships', { person_id: step, as: 'parent', of: ids.secret, kind: 'biological' })).status, 400);
+  assert.equal((await admin.post('/api/relationships', { person_id: step, as: 'parent', of: ids.secret, kind: 'step' })).status, 200);
+  assert.equal((await admin.patch('/api/relationships/parent', { parent_id: step, child_id: ids.secret, kind: 'adopted' })).status, 200);
+  const tree = (await admin.get('/api/tree')).body;
+  const link = tree.parents.find(([pid, cid]) => pid === step && cid === ids.secret);
+  assert.equal(link?.[2], 'adopted');
+});
+
+test('starting person setting and profile photo unset work', async () => {
+  assert.equal((await admin.patch('/api/settings', { home_person_id: ids.henry })).status, 200);
+  const session = (await anon.get('/api/session')).body;
+  assert.equal(session.site.home_person_id, ids.henry);
+  // Unset Grace's profile photo without deleting the photo.
+  assert.equal((await admin.post(`/api/people/${ids.grace}/photo`, { photo_id: null })).status, 200);
+  const grace = (await admin.get(`/api/people/${ids.grace}`)).body.person;
+  assert.equal(grace.photo_id, null);
+  assert.equal(grace.photo, null);
+});
+
+test('JSON export and same-sex GEDCOM import work', async () => {
+  const exp = await admin.get('/api/export/json');
+  assert.equal(exp.status, 200);
+  assert.equal(exp.body.format, 'marrow-tree');
+  assert.ok(exp.body.people.length > 0);
+  const sameSexGed = [
+    '0 HEAD',
+    '1 GEDC',
+    '2 VERS 5.5.1',
+    '0 @I1@ INDI',
+    '1 NAME Alex /Vance/',
+    '1 SEX F',
+    '0 @I2@ INDI',
+    '1 NAME Maya /Vance/',
+    '1 SEX F',
+    '0 @F1@ FAM',
+    '1 WIFE @I1@',
+    '1 WIFE @I2@',
+    '1 MARR',
+    '0 TRLR',
+  ].join('\r\n');
+  const beforeUnions = (await admin.get('/api/tree')).body.unions.length;
+  const r = await admin.post('/api/import/gedcom', { text: sameSexGed });
+  assert.equal(r.status, 200);
+  const afterUnions = (await admin.get('/api/tree')).body.unions.length;
+  assert.equal(afterUnions, beforeUnions + 1);
+});
+
+test('relationship finder labels blood, cousin, and in-law links accurately', () => {
+  const g = buildGraph({
+    people: [
+      { id: 1, given_names: 'Grandma', surname: 'A', sex: 'female' },
+      { id: 2, given_names: 'Mom', surname: 'A', sex: 'female' },
+      { id: 3, given_names: 'Uncle', surname: 'A', sex: 'male' },
+      { id: 4, given_names: 'Me', surname: 'A', sex: 'male' },
+      { id: 5, given_names: 'Cousin', surname: 'A', sex: 'female' },
+      { id: 6, given_names: 'Spouse', surname: 'B', sex: 'female' },
+      { id: 7, given_names: 'MotherInLaw', surname: 'B', sex: 'female' },
+    ],
+    parents: [
+      [1, 2, 'biological'],
+      [1, 3, 'biological'],
+      [2, 4, 'biological'],
+      [3, 5, 'biological'],
+      [7, 6, 'biological'],
+    ],
+    unions: [{ id: 1, a: 4, b: 6, kind: 'married' }],
+  });
+  assert.equal(findRelationship(g, 4, 1)?.label, 'Grandmother');
+  assert.equal(findRelationship(g, 4, 3)?.label, 'Uncle');
+  assert.equal(findRelationship(g, 4, 5)?.label, '1st cousin');
+  assert.equal(findRelationship(g, 4, 6)?.label, 'Wife');
+  assert.equal(findRelationship(g, 4, 7)?.label, 'Mother-in-law');
 });

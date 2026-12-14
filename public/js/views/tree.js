@@ -1,7 +1,8 @@
 import { h, add, clear, icon, avatar, displayName, lifeSpan, formatDate, visibilityBadge } from '../lib.js';
 import { state, loadGraph, canEdit, navigate, homePersonId, savePrefs } from '../store.js';
+import { findRelationship } from '../graph.js';
 import { layoutHourglass, linePath, CARD_W, CARD_H } from '../layout.js';
-import { openPersonForm } from '../editor.js';
+import { openPersonForm, openRelationFinder } from '../editor.js';
 
 const MIN_K = 0.2;
 const MAX_K = 2.2;
@@ -19,6 +20,13 @@ export async function treeView(root, params) {
   let focusId = Number(params.id) || homePersonId();
   if (!g.get(focusId)) focusId = homePersonId();
 
+  const cam = { x: 0, y: 0, k: 1 };
+  const origin = { x: 0, y: 0 };
+  let layout = null;
+  let cards = new Map();
+  let panelOpen = false;
+  let legendEl = null;
+
   const svg = h('svg.tree-lines', { 'aria-hidden': 'true' });
   const cardsLayer = h('div.tree-cards');
   const stage = h('div.tree-stage', svg, cardsLayer);
@@ -26,12 +34,6 @@ export async function treeView(root, params) {
   const panel = h('aside.panel', { 'aria-label': 'Person details' });
   const controls = buildControls();
   view.append(viewport, controls, panel);
-
-  const cam = { x: 0, y: 0, k: 1 };
-  const origin = { x: 0, y: 0 };
-  let layout = null;
-  let cards = new Map();
-  let panelOpen = false;
 
   function applyCam(animate = false) {
     stage.classList.toggle('animating', animate);
@@ -140,7 +142,7 @@ export async function treeView(root, params) {
       },
     }, icon('plus', 14));
     const out = [];
-    if (g2.parentsOf(id).length < 2) out.push(make('handle-up', 'Add parent', 'parent'));
+    if (g2.parentLinks(id).filter((l) => l.kind === 'biological').length < 2) out.push(make('handle-up', 'Add parent', 'parent'));
     out.push(make('handle-down', 'Add child', 'child'));
     out.push(make('handle-right', 'Add partner', 'partner'));
     if (g2.parentsOf(id).length) out.push(make('handle-left', 'Add sibling', 'sibling'));
@@ -174,6 +176,8 @@ export async function treeView(root, params) {
   function renderPanel() {
     const p = state.graph.get(focusId);
     const g2 = state.graph;
+    const myId = state.session?.user?.person_id;
+    const relToMe = !p.private && myId && myId !== p.id ? findRelationship(g2, myId, p.id) : null;
     clear(panel);
     const group = (label, ids) => ids.length > 0 && h('div.panel-group', h('h4', label),
       h('div.mini-list', ids.map((id) => {
@@ -186,7 +190,10 @@ export async function treeView(root, params) {
         h('h2.serif', displayName(p, { full: true })),
         p.nickname && h('p.muted', `Known as ${p.nickname}`),
         h('p.panel-life', lifeSpan(p)),
-        !p.private && visibilityBadge(p.visibility)),
+        !p.private && h('div.panel-badges',
+          visibilityBadge(p.visibility),
+          myId === p.id && h('span.badge.badge-me', 'You'),
+          relToMe && h('span.badge.badge-rel', `Your ${relToMe.label.toLowerCase()}`))),
       p.private
         ? h('p.muted.panel-private', 'This person’s details are only visible to signed-in family members.')
         : h('dl.facts',
@@ -196,6 +203,9 @@ export async function treeView(root, params) {
       h('div.panel-actions',
         !p.private && h('a.btn.btn-primary', { href: `/person/${p.id}` }, 'Open profile'),
         canEdit() && !p.private && h('button.btn', { type: 'button', on: { click: async () => { if (await openPersonForm({ person: p })) render(); } } }, icon('edit', 15), 'Edit')),
+      !p.private && g2.size >= 2 && h('button.btn.btn-sm.btn-ghost.panel-rel-btn', {
+        type: 'button', on: { click: () => openRelationFinder(p.id) },
+      }, icon('link', 14), 'How are they related to someone?'),
       group('Parents', g2.parentsOf(p.id)),
       group('Partners', g2.partnersOf(p.id)),
       group('Children', g2.childrenOf(p.id)),
@@ -215,20 +225,38 @@ export async function treeView(root, params) {
   function buildControls() {
     const stepper = (label, key, ic) => {
       const value = h('span.stepper-value', String(state.treePrefs[key]));
+      const minus = h('button.icon-btn', { type: 'button', 'aria-label': `Fewer ${label.toLowerCase()}` }, '−');
+      const plus = h('button.icon-btn', { type: 'button', 'aria-label': `More ${label.toLowerCase()}` }, '+');
+      const sync = () => {
+        const v = state.treePrefs[key];
+        value.textContent = String(v);
+        minus.disabled = v <= 0;
+        plus.disabled = v >= 8;
+      };
       const set = (d) => {
         state.treePrefs[key] = Math.max(0, Math.min(8, state.treePrefs[key] + d));
-        value.textContent = String(state.treePrefs[key]);
+        sync();
         savePrefs();
         render();
       };
+      minus.addEventListener('click', () => set(-1));
+      plus.addEventListener('click', () => set(1));
+      sync();
       return h('div.stepper', { title: label },
-        h('span.stepper-label', icon(ic, 14), label),
-        h('button.icon-btn', { type: 'button', 'aria-label': `Fewer ${label.toLowerCase()}`, on: { click: () => set(-1) } }, '−'),
-        value,
-        h('button.icon-btn', { type: 'button', 'aria-label': `More ${label.toLowerCase()}`, on: { click: () => set(1) } }, '+'));
+        h('span.stepper-label', icon(ic, 14), label), minus, value, plus);
     };
     const zoomBtn = (ic, label, fn) => h('button.icon-btn', { type: 'button', title: label, 'aria-label': label, on: { click: fn } }, icon(ic));
+    legendEl = h('div.tree-legend', { hidden: true, role: 'region', 'aria-label': 'Tree guide' },
+      h('div.legend-head',
+        h('strong', 'Tree guide'),
+        h('button.icon-btn', { type: 'button', 'aria-label': 'Close guide', on: { click: () => { legendEl.hidden = true; } } }, icon('x', 15))),
+      h('div.legend-rows',
+        h('div.legend-row', h('span.legend-line.legend-union'), h('span', 'Married or partners')),
+        h('div.legend-row', h('span.legend-line.legend-ended'), h('span', 'Divorced or separated')),
+        h('div.legend-row', h('span.legend-line.legend-child'), h('span', 'Parent and child'))),
+      h('p.legend-tips.muted', 'Click anyone to centre on them. Click the highlighted person for details. Arrow keys move, +/− zoom, / searches.'));
     return h('div.tree-controls',
+      legendEl,
       h('div.control-group',
         zoomBtn('zoomOut', 'Zoom out', () => zoomBy(1 / 1.25)),
         zoomBtn('zoomIn', 'Zoom in', () => zoomBy(1.25)),
@@ -237,7 +265,8 @@ export async function treeView(root, params) {
           const home = homePersonId();
           if (home === focusId) centerOn(origin.x, origin.y, true);
           else setFocus(home);
-        })),
+        }),
+        zoomBtn('help', 'Tree guide & shortcuts', () => { legendEl.hidden = !legendEl.hidden; })),
       h('div.control-group.gens', stepper('Ancestors', 'up', 'chevronUp'), stepper('Descendants', 'down', 'chevronDown')));
   }
 
@@ -340,7 +369,11 @@ export async function treeView(root, params) {
       return;
     }
     const card = e.target.closest('.tcard');
-    if (!card) return;
+    if (!card) {
+      if (legendEl && !legendEl.hidden) legendEl.hidden = true;
+      if (panelOpen) togglePanel(false);
+      return;
+    }
     const id = Number(card.dataset.id);
     if (id === focusId) togglePanel();
     else setFocus(id);
@@ -369,7 +402,11 @@ export async function treeView(root, params) {
         return;
       case '+': case '=': zoomBy(1.25); return;
       case '-': zoomBy(1 / 1.25); return;
-      case 'Escape': if (panelOpen) togglePanel(false); return;
+      case '?': if (legendEl) legendEl.hidden = !legendEl.hidden; return;
+      case 'Escape':
+        if (legendEl && !legendEl.hidden) legendEl.hidden = true;
+        else if (panelOpen) togglePanel(false);
+        return;
       default: return;
     }
     e.preventDefault();

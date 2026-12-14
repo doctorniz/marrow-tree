@@ -245,14 +245,18 @@ export function importGedcom(db, text, { userId, visibility }) {
   let familyCount = 0;
 
   for (const f of records.filter((x) => x.tag === 'FAM' && x.xref)) {
-    const partners = ['HUSB', 'WIFE'].map((t) => ids.get(childValue(f, t))).filter((x) => x != null);
+    const partners = f.children
+      .filter((c) => c.tag === 'HUSB' || c.tag === 'WIFE')
+      .map((c) => ids.get(c.value.trim()))
+      .filter((x) => x != null);
+    const uniquePartners = [...new Set(partners)];
     const children = f.children.filter((c) => c.tag === 'CHIL').map((c) => c.value.trim());
     familyCount++;
-    if (partners.length === 2) {
+    if (uniquePartners.length >= 2) {
       const marr = child(f, 'MARR');
       const div = child(f, 'DIV');
       insertUnion.run(
-        partners[0], partners[1], div ? 'divorced' : marr ? 'married' : 'partner',
+        uniquePartners[0], uniquePartners[1], div ? 'divorced' : marr ? 'married' : 'partner',
         marr ? fromGedDate(childValue(marr, 'DATE')).slice(0, 60) : '',
         div ? fromGedDate(childValue(div, 'DATE')).slice(0, 60) : '',
         marr ? childValue(marr, 'PLAC').slice(0, 300) : '',
@@ -265,7 +269,7 @@ export function importGedcom(db, text, { userId, visibility }) {
       const famc = indis.get(cx)?.children.find((c) => c.tag === 'FAMC' && c.value.trim() === f.xref);
       const pedi = famc ? childValue(famc, 'PEDI').toLowerCase() : '';
       const kind = pedi === 'adopted' ? 'adopted' : pedi === 'foster' ? 'foster' : 'biological';
-      for (const pid of partners) if (pid !== cid) insertLink.run(pid, cid, kind);
+      for (const pid of uniquePartners) if (pid !== cid) insertLink.run(pid, cid, kind);
     }
   }
   return { people: peopleCount, families: familyCount, firstId };
